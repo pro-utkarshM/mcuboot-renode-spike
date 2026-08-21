@@ -132,6 +132,21 @@ returned the intentional incomplete status. A bounded
 matrix through `run_matrix.sh`, checkpointed cuts 9 through 16, and returned
 the same intentional incomplete status.
 
+On 2026-08-21 an opt-in checkpoint worker was measured against the reference
+runner on the same container image and the same clean trace. A post-upload
+checkpoint froze the clean prefix at completed operation 10,165 in 17.71
+seconds. Cuts 10,166, 15,355, 30,709 and the contiguous block 20,000 through
+20,005 were then produced from that checkpoint and graded by the unchanged
+`tests/verify_cutpoint.sh`. All nine rows passed, and every one differed from
+its freshly generated fresh-process row in exactly one column, `uart_raw_hash`,
+which `tests/determinism.sh` already excludes for the reason recorded above.
+`final_image`, `boots`, `state_valid`, `result`, `flash_hash`, `trace_hash`,
+`uart_semantic_hash`, `mcumgr_hash` and `fault_snapshot_hash` were identical.
+On the six-cut block, one worker took 76 seconds against 156 seconds for the
+reference runner, or 12.67 against 26.00 seconds per case. This is a
+differential result for the worker, not a proof gate; the worker is not yet
+wired into `make proof` and the checked-in verdict is unaffected.
+
 ## Known limitations
 
 - The model covers the NVMC register sequences used by the pinned nRF52840

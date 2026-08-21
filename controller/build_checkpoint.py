@@ -64,6 +64,9 @@ def build(output_dir: Path, source_flash: Path, image: Path,
     require_file(source_flash)
     require_file(image)
     require_file(BOOT_SCRIPT)
+    # Renode's monitor resolves an @path against its own working directory, so
+    # every path handed to it has to be absolute.
+    output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     snapshot = output_dir / "checkpoint.save"
     prefix_trace = output_dir / "prefix-trace.log"

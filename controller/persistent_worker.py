@@ -78,6 +78,10 @@ def main() -> int:
     parser.add_argument("--timing-output", type=Path)
     arguments = parser.parse_args()
 
+    # Renode's monitor resolves an @path against its own working directory, so
+    # every path handed to it has to be absolute.
+    arguments.checkpoint_dir = arguments.checkpoint_dir.resolve()
+    arguments.run_root = arguments.run_root.resolve()
     manifest = load_checkpoint(arguments.checkpoint_dir)
     cuts = parse_cuts(arguments.cuts)
     prefix_operations = int(manifest["prefix_operations"])
