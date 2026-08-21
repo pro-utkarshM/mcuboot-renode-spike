@@ -1,5 +1,37 @@
 # Cut the OTA power-loss proof to under 24 hours
 
+## Status — branch `proof-runtime-24h`
+
+Workstream A foundation has landed and is differentially verified.
+
+| Landed | Commit |
+| --- | --- |
+| `run_fault_suffix` split out of `traced_update` | `5c61004` |
+| `controller/build_checkpoint.py`, `controller/persistent_worker.py`, `tests/verify_cutpoint.sh` | `f6f5c16` |
+| Renode `@path` resolution fix, measured differential | `96425de` |
+
+**Measured 2026-08-21, stock `boot.resc`, one worker:**
+
+- Post-upload checkpoint built at completed operation 10,165 in 17.71 s.
+- Cuts 10,166 / 15,355 / 30,709 and the block 20,000–20,005 produced from it,
+  all graded by the unchanged `tests/verify_cutpoint.sh`, all pass.
+- All nine rows differ from freshly generated fresh-process rows in exactly one
+  column — `uart_raw_hash`, already excluded by `tests/determinism.sh:46-48`.
+- Six-cut A/B: **156 s → 76 s, 26.00 → 12.67 s/case, 2.05x**.
+
+This 2.05x is from checkpointing alone and is orthogonal to native RAM + ROMD,
+which prior experiments measured at a further ~1.4x.
+
+**Not yet done in A:** switch the worker to `renode/boot-native-ram.resc`,
+decide/build ROMD, sweep worker lifetime (24/48/96 branches), and wire the
+worker into `tests/run_matrix.sh` behind the opt-in switch. Nothing calls the
+worker from `make proof` yet, so the reference path and the verdict are
+unchanged.
+
+**Scope limit worth remembering:** the worker only serves cuts after the
+checkpoint operation. Upload cuts 1–10,165 (33% of the matrix) still run the
+fresh path — that is what Workstreams D and E address.
+
 ## Context
 
 `make proof` must execute **153,545 emulated cases** (30,709 cut points × 5 repetitions).
