@@ -414,65 +414,79 @@ def traced_update(source_flash: Path, image: Path, output_dir: Path,
             else:
                 session.wait_marker(negative_marker, timeout=45.0)
         else:
-            fault_before_reset = fault_transition_complete(session, fault_after)
-            if not stage_interrupted_by_fault:
-                session.run_mcumgr("reset", attempts=3, timeout=15.0)
-            wait_for(
-                lambda: fault_transition_complete(session, fault_after),
-                f"configured power loss after operation {fault_after}",
-                OTA_BOOT_TIMEOUT)
-
-            # Do not query the old application in the small interval between
-            # an acknowledged reset command and the reset taking effect. Cuts
-            # that fire during the v2 application have one pre-cut v2 marker
-            # and require a second, post-cut recovery marker. Upload/swap cuts
-            # and faults already consumed before this reset need only one.
-            try:
-                first_operation_in_range(
-                    session.trace_path, STORAGE_OFFSET, FLASH_SIZE)
-                application_phase_cut = not fault_before_reset
-            except ControllerError:
-                application_phase_cut = False
-            required_boots = 2 if application_phase_cut else 1
-
-            def recovery_boot_seen() -> bool:
-                markers = re.findall(
-                    r"^FIRMWARE_VERSION=(?:1\.0\.0|2\.0\.0)\r?$",
-                    session.read_uart(reset_offset), flags=re.MULTILINE)
-                return len(markers) >= required_boots
-
-            wait_for(recovery_boot_seen, "post-fault application boot",
-                     OTA_BOOT_TIMEOUT)
-            if negative_marker is not None:
-                session.wait_marker(negative_marker, reset_offset,
-                                    OTA_BOOT_TIMEOUT)
-
-            # A cut during upload or swap resumes and can converge to v2. A
-            # cut after the test image starts but before confirmation correctly
-            # reverts to v1. Query the recovered firmware instead of assuming
-            # one outcome; the verifier accepts only these two stable states.
-            recovered_list = session.image_list()
-            final_image = active_image(recovered_list)
-            if final_image == "v2":
-                if negative_marker is None:
-                    wait_for(
-                        lambda: ("DURABLE_WRITE_SENTINEL=1" in session.read_uart()
-                                 or "DURABLE_STATE=already-present" in
-                                 session.read_uart()),
-                        "durable v2 state marker", 45.0)
-                    session.wait_marker("IMAGE_CONFIRMATION=complete", timeout=45.0)
-            elif negative_marker is not None:
-                raise ControllerError(
-                    "negative firmware reverted before its seeded bug executed")
-            else:
-                session.wait_marker("PERSISTENT_SETTING=loaded:generation=1",
-                                    reset_offset, OTA_BOOT_TIMEOUT)
+            final_image = run_fault_suffix(
+                session, fault_after, reset_offset, stage_interrupted_by_fault,
+                negative_marker)
 
         final_version = "2.0.0" if final_image == "v2" else "1.0.0"
         # Bounded recovery boots prove that the selected image remains stable.
         for _ in range(2):
             reset_and_wait(session, final_version)
         save_final_list(session, output_dir)
+
+
+def run_fault_suffix(session: RenodeSession, fault_after: int,
+                     reset_offset: int, stage_interrupted_by_fault: bool,
+                     negative_marker: str | None = None) -> str:
+    """Drive one cut from the armed pre-fault state to a recovered image.
+
+    Split out of traced_update so a session restored from a pre-fault
+    checkpoint runs the identical suffix; the graded evidence must not depend
+    on how the pre-fault state was reached.
+    """
+    fault_before_reset = fault_transition_complete(session, fault_after)
+    if not stage_interrupted_by_fault:
+        session.run_mcumgr("reset", attempts=3, timeout=15.0)
+    wait_for(
+        lambda: fault_transition_complete(session, fault_after),
+        f"configured power loss after operation {fault_after}",
+        OTA_BOOT_TIMEOUT)
+
+    # Do not query the old application in the small interval between an
+    # acknowledged reset command and the reset taking effect. Cuts that fire
+    # during the v2 application have one pre-cut v2 marker and require a
+    # second, post-cut recovery marker. Upload/swap cuts and faults already
+    # consumed before this reset need only one.
+    try:
+        first_operation_in_range(
+            session.trace_path, STORAGE_OFFSET, FLASH_SIZE)
+        application_phase_cut = not fault_before_reset
+    except ControllerError:
+        application_phase_cut = False
+    required_boots = 2 if application_phase_cut else 1
+
+    def recovery_boot_seen() -> bool:
+        markers = re.findall(
+            r"^FIRMWARE_VERSION=(?:1\.0\.0|2\.0\.0)\r?$",
+            session.read_uart(reset_offset), flags=re.MULTILINE)
+        return len(markers) >= required_boots
+
+    wait_for(recovery_boot_seen, "post-fault application boot",
+             OTA_BOOT_TIMEOUT)
+    if negative_marker is not None:
+        session.wait_marker(negative_marker, reset_offset, OTA_BOOT_TIMEOUT)
+
+    # A cut during upload or swap resumes and can converge to v2. A cut after
+    # the test image starts but before confirmation correctly reverts to v1.
+    # Query the recovered firmware instead of assuming one outcome; the
+    # verifier accepts only these two stable states.
+    recovered_list = session.image_list()
+    final_image = active_image(recovered_list)
+    if final_image == "v2":
+        if negative_marker is None:
+            wait_for(
+                lambda: ("DURABLE_WRITE_SENTINEL=1" in session.read_uart()
+                         or "DURABLE_STATE=already-present" in
+                         session.read_uart()),
+                "durable v2 state marker", 45.0)
+            session.wait_marker("IMAGE_CONFIRMATION=complete", timeout=45.0)
+    elif negative_marker is not None:
+        raise ControllerError(
+            "negative firmware reverted before its seeded bug executed")
+    else:
+        session.wait_marker("PERSISTENT_SETTING=loaded:generation=1",
+                            reset_offset, OTA_BOOT_TIMEOUT)
+    return final_image
 
 
 def first_operation_in_range(trace_path: Path, start: int, end: int) -> int:
