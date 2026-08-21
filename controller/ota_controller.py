@@ -230,6 +230,176 @@ class RenodeSession:
         self.stop()
 
 
+class PersistentRenodeSession:
+    """One long-lived Renode process that replays many cuts from one checkpoint.
+
+    Every branch reloads the same pre-fault native snapshot, so the emulator's
+    .NET startup and the clean OTA prefix are paid once per worker instead of
+    once per cut.  The attribute surface deliberately matches RenodeSession so
+    run_fault_suffix and the shared helpers operate on either.
+    """
+
+    def __init__(self, checkpoint: Path, prefix_operations: int,
+                 prefix_trace: Path, prefix_uart: Path):
+        require_file(checkpoint)
+        require_file(prefix_trace)
+        require_file(prefix_uart)
+        self.checkpoint = checkpoint
+        self.prefix_operations = prefix_operations
+        self.prefix_trace = prefix_trace
+        self.prefix_uart = prefix_uart
+        self.process: subprocess.Popen[bytes] | None = None
+        self._stream = None
+        self._runtime_dir: Path | None = None
+        self._branch = 0
+        self.output_dir: Path | None = None
+        self.fault_after = 0
+        self.pty: Path | None = None
+        self.uart: Path | None = None
+        self.trace_path: Path | None = None
+        self.renode_log: Path | None = None
+        self.fault_evidence: Path | None = None
+        self.fault_snapshot: Path | None = None
+        self.mcumgr_log: Path | None = None
+
+    # Renode's console accepts one command per line on stdin.  Failures show
+    # up as the branch's next wait_for timing out, which is the same failure
+    # mode the fresh-process path already has.
+    def _send(self, command: str) -> None:
+        if self.process is None or self.process.poll() is not None:
+            raise ControllerError("Renode exited while driving the worker")
+        self.process.stdin.write((command + "\n").encode())
+        self.process.stdin.flush()
+
+    def start(self) -> "PersistentRenodeSession":
+        self._runtime_dir = Path(tempfile.mkdtemp(prefix="ota-persistent-run-"))
+        home = self._runtime_dir / "home"
+        (home / ".config" / "renode").mkdir(parents=True)
+        # Reflection serialization is what makes the custom flash and RAM
+        # models restorable; the default mode cannot serialize them.
+        (home / ".config" / "renode" / "config").write_text(
+            "[general]\nserialization-mode = Reflection\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["HOME"] = str(home)
+        env["XDG_CONFIG_HOME"] = str(home / ".config")
+        self.renode_log = self._runtime_dir / "renode-process.log"
+        self._stream = self.renode_log.open("wb")
+        self.process = subprocess.Popen([
+            "renode", "--disable-gui", "--console", "--plain", "--hide-log",
+            "-e", f"include @{BOOT_SCRIPT}",
+            "-e", "Clear",
+        ], stdin=subprocess.PIPE, stdout=self._stream,
+           stderr=subprocess.STDOUT, env=env)
+        return self
+
+    def restore(self, cut: int, output_dir: Path) -> None:
+        if cut <= self.prefix_operations:
+            raise ControllerError(
+                f"cut {cut} is not after checkpoint operation "
+                f"{self.prefix_operations}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir = output_dir
+        self.fault_after = cut
+        self._branch += 1
+        branch = self._runtime_dir / f"branch-{self._branch}"
+        branch.mkdir()
+        self.pty = branch / "mcumgr-uart"
+        self.flash = branch / "ota-flash.bin"
+        self.uart = branch / "uart.log"
+        self.trace_path = branch / "flash-operations.log"
+        self.fault_evidence = branch / "fault-operation.txt"
+        self.fault_snapshot = branch / "fault-committed-flash.bin"
+        self.mcumgr_log = output_dir / "mcumgr-commands.log"
+        self._final_flash = branch / "final-flash.bin"
+
+        self._send(f"Load @{self.checkpoint}")
+        self._send("mach set 0")
+        self._send("machine PostCreationActions")
+        self._send(f'emulation CreateUartPtyTerminal "term_{self._branch}" '
+                   f'"{self.pty}" true')
+        self._send(f"connector Connect sysbus.uart0 term_{self._branch}")
+        # RebindHostResources refuses a snapshot whose operation counter is not
+        # exactly prefix_operations, or one that already fired a fault, so a
+        # mismatched or reused lineage cannot silently produce evidence.
+        self._send(f"sysbus.flash RebindHostResources @{self.flash} "
+                   f"@{self.trace_path} {cut} {self.prefix_operations}")
+        self._send(f"uart0 CreateFileBackend @{self.uart} true")
+        self._send("start")
+        wait_for(lambda: self.pty.exists() and self.uart.exists(),
+                 "branch UART PTY", 30.0)
+
+    def finish(self) -> None:
+        self._send("pause")
+        self._send(f"sysbus.flash SaveFlash @{self._final_flash}")
+        wait_for(lambda: self._final_flash.is_file()
+                 and self._final_flash.stat().st_size == FLASH_SIZE,
+                 "saved final flash", 30.0)
+        self._send(f"uart0 CloseFileBackend @{self.uart}")
+        self._send(f'emulation RemoveHostExternal "term_{self._branch}"')
+        self._send("sysbus.flash CloseHostResources")
+        self._send("Clear")
+
+        # The reference artifacts are whole-run evidence, so the suffix is
+        # stitched back onto the checkpoint's prefix before verification.  The
+        # model keeps counting from the restored operation number, so the two
+        # halves already join at prefix_operations without renumbering.
+        (self.output_dir / "flash-operations.log").write_bytes(
+            self.prefix_trace.read_bytes() + self.trace_path.read_bytes())
+        (self.output_dir / "uart.log").write_bytes(
+            self.prefix_uart.read_bytes() + self.uart.read_bytes())
+        shutil.copyfile(self._final_flash, self.output_dir / "final-flash.bin")
+        for source, name in ((self.fault_evidence, "fault-operation.txt"),
+                             (self.fault_snapshot, "fault-committed-flash.bin")):
+            if source.is_file():
+                shutil.copyfile(source, self.output_dir / name)
+
+    def close(self) -> None:
+        if self.process is not None and self.process.poll() is None:
+            try:
+                self._send("quit")
+                self.process.wait(timeout=10.0)
+            except (ControllerError, subprocess.TimeoutExpired, OSError):
+                self.process.kill()
+                self.process.wait(timeout=5.0)
+        if self._stream is not None:
+            self._stream.close()
+        if self.renode_log is not None and self.output_dir is not None:
+            shutil.copyfile(self.renode_log,
+                            self.output_dir / "renode-process.log")
+        if self._runtime_dir is not None:
+            shutil.rmtree(self._runtime_dir, ignore_errors=True)
+            self._runtime_dir = None
+
+    def __enter__(self) -> "PersistentRenodeSession":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+
+# Bound methods reused verbatim from the fresh-process session: the persistent
+# session exposes the same paths, so the UART and MCUmgr helpers do not need a
+# second implementation.
+for _name in ("uart_offset", "read_uart", "wait_marker", "run_mcumgr",
+              "image_list"):
+    setattr(PersistentRenodeSession, _name, getattr(RenodeSession, _name))
+del _name
+
+
+def run_checkpoint_cutpoint(session: PersistentRenodeSession, cut: int,
+                            output_dir: Path) -> str:
+    """Produce one cut's evidence from an already-running persistent worker."""
+    session.restore(cut, output_dir)
+    final_image = run_fault_suffix(
+        session, cut, session.uart_offset(), stage_interrupted_by_fault=False)
+    final_version = "2.0.0" if final_image == "v2" else "1.0.0"
+    for _ in range(2):
+        reset_and_wait(session, final_version)
+    save_final_list(session, output_dir)
+    session.finish()
+    return final_image
+
+
 def make_factory_flash(output: Path) -> None:
     boot = FIXTURES / "v1-mcuboot.bin"
     v1 = FIXTURES / "sealed-v1-signed.bin"

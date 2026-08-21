@@ -22,8 +22,11 @@ readonly sealed_paths=(
     "$app_root/renode/FaultInjectingFlash.cs"
     "$app_root/controller"
     "$app_root/controller/ota_controller.py"
+    "$app_root/controller/persistent_worker.py"
+    "$app_root/controller/build_checkpoint.py"
     "$app_root/tests"
     "$app_root/tests/verify_state.py"
+    "$app_root/tests/verify_cutpoint.sh"
 )
 : > "$output/sealed-paths.txt"
 for path in "${sealed_paths[@]}"; do
